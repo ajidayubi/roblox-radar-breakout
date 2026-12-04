@@ -33,11 +33,12 @@ How it decides, in short:
   fade gently. Games are ranked by projected total, strongest first.
 
 The program reads the snapshot from /input/<id>.in and writes its answer to
-/output/<id>.out (the grader mounts exactly one case at a time). Given an
-input and an output path on the command line, or a snapshot on stdin, it
-uses those instead, so it can be run by hand. It uses only the standard
-library, needs no network, and is deterministic: the same input always
-writes the same bytes.
+/output/<id>.out (the grader mounts exactly one case at a time); under the
+process driver those mounts are named by MAKEFUN_INPUT_DIR and
+MAKEFUN_OUTPUT_DIR instead. Given an input and an output path on the command
+line, or a snapshot on stdin, it uses those instead, so it can be run by
+hand. It uses only the standard library, needs no network, and is
+deterministic: the same input always writes the same bytes.
 """
 
 import json
@@ -210,18 +211,24 @@ def rank(snapshot):
 
 
 def find_case():
-    """Locate the mounted case, an argv case, or fall back to stdin/stdout."""
+    """Locate the mounted case, an argv case, or fall back to stdin/stdout.
+
+    The grader mounts the case at /input and expects the answer in /output.
+    Under the process driver those mounts are local directories named by the
+    MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR environment variables, so the
+    variables win over the literal paths when they are set.
+    """
     if len(sys.argv) >= 3:
         return sys.argv[1], sys.argv[2]
-    input_dir = "/input"
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     if os.path.isdir(input_dir):
         names = sorted(f for f in os.listdir(input_dir) if f.endswith(".in"))
         if names:
             name = names[0]
-            out_dir = "/output"
-            os.makedirs(out_dir, exist_ok=True)
+            os.makedirs(output_dir, exist_ok=True)
             return os.path.join(input_dir, name), os.path.join(
-                out_dir, name[:-3] + ".out"
+                output_dir, name[:-3] + ".out"
             )
     return None, None
 
