@@ -106,10 +106,15 @@ def linear_gain(slope, horizon=HORIZON_DAYS):
     return total
 
 
+def window_total(games, window):
+    """Total daily visits of all games over one slice of the window."""
+    return sum(sum(g["daily_visits"][window]) for g in games)
+
+
 def platform_bar(games):
     """Adaptive bar from platform drift (last 3 days vs first 3 days)."""
-    first3 = sum(sum(g["daily_visits"][:3]) for g in games)
-    last3 = sum(sum(g["daily_visits"][-3:]) for g in games)
+    first3 = window_total(games, slice(0, 3))
+    last3 = window_total(games, slice(-3, None))
     drift = (last3 / first3) if first3 else 1.0
     bar = BAR_BASE * (BAR_DRIFT_REF / drift) ** 3
     return max(BAR_MIN, min(BAR_MAX, bar))
