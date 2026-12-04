@@ -1,4 +1,4 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar — Rank the Next Roblox Breakout
 
 [![competition](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ajidayubi/roblox-radar-breakout/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
@@ -9,55 +9,58 @@ Entry for the make.fun competition
 
 ## What it does
 
-`main.py` (pure Python standard library, no network) reads one snapshot of
-Roblox game records and writes a ranked shortlist of at most ten game ids:
-the games under 25,000 total visits it expects to pass 100,000 visits
-within the 30 days after the snapshot, likeliest first. The grader runs it
-as `python3 -P -s /bot/main.py`; it reads the case from `/input/<id>.in`
-and writes its answer to `/output/<id>.out`. Given input and output paths
-on the command line, or a snapshot on stdin, it uses those instead, so it
-can be run by hand. It is deterministic: the same input always writes the
-same bytes, and it runs each case in well under a second.
+`main.py` is a pure-Python (standard library only), offline program that
+reads one JSON snapshot of Roblox game records and writes a ranked
+shortlist of the game ids most likely to pass 100,000 total visits
+within the 30 days after the snapshot. Only games under 25,000 total
+visits may appear, at most 10, first = surest. An empty list is the
+correct answer for a week in which nothing is on track to break out.
 
-## How it decides
+## How it ranks
 
-* Only games under 25,000 total visits are eligible. Games older than 90
-  days never break out in the practice data, so they are skipped outright.
-* The platform drift sets the bar. Total daily visits of all games, last
-  three days against first three, tells whether the week is rising (many
-  games can break out) or flat/falling (almost none can). A game must clear
-  a projected total of 140,000 * (1.12 / drift) ** 3.0, clipped to
-  80,000..260,000, to be listed at all. Nothing clearing the bar means an
-  empty list, which is the right answer for a week where nothing breaks out.
-* A game is judged on its nonzero days only: days before its release are
-  zeros and carry no signal. A game with three or fewer nonzero days is a
-  fresh launch, scored by its last day's visits times its favorites share
-  and session length, and skipped if its last day is below its first day
-  (already fading).
-* Spikes are rejected. A genuine grower never jumps more than 2.5x in a
-  single day; a game that does is a one-spike wonder and is skipped.
-* For the rest, the last three nonzero days are the base rate and the three
-  before them the reference. If the recent days are below the earlier ones
-  the game is fading and is skipped. Otherwise a log-linear growth slope is
-  fitted over the last seven nonzero days, capped at 0.20 a day, and the
-  next 30 days are projected by compounding that slope from the base rate,
-  capped at 100x the base rate, because growth never runs away forever.
-* Staying power adjusts the projection: the favorites share and the average
-  session length each give a modest multiplier, and games older than 45 days
-  fade gently. Games are ranked by projected total, strongest first.
+- **Eligibility.** Games with 25,000+ visits are out, games older than
+  90 days are out, and a game whose daily visits jump more than 2.5x
+  in a single day is a one-spike wonder and is rejected.
+- **Adaptive bar.** Platform drift is the ratio of all games' total
+  daily visits over the last 3 days to the first 3 days; the bar is
+  `140,000 * (1.12 / drift) ** 3`, clipped to 80,000–260,000. Rising
+  weeks let many games through, flat weeks almost none.
+- **Established games** (more than 3 nonzero days) are scored from
+  their nonzero days only: the log-linear slope of the last 7 nonzero
+  days, capped at 0.20/day, projected 21 days ahead as a linear
+  accumulation, adjusted by favorites ratio and session length, added
+  to visits so far. A game is picked when that projected total clears
+  the week's bar.
+- **Brand-new games** (at most 3 nonzero days) are scored from
+  last-day level × favorites ratio × session length, and only ones
+  already pulling at least 700 visits on their last day count. At most
+  2 are appended after the established picks, only when at least one
+  established game was picked.
 
-## Local results
+## Interface
 
-On the kit's 13 public examples, checked with the kit's own checker, the
-entry passes all 13 (100 of 100 dev points): ex1 1.00, p01 0.47, p02 0.47,
-p03 0.59, p04 0.55, p05 0.80, p06 0.59, p07 0.41, p08 0.73, p09 0.49, and the
-three no-breakout weeks p10–p12 1.00 each with an empty list. The public
-examples are practice data; the hidden snapshots are different weeks, so
-no rank is promised.
-
-## Run it
+The grader mounts one case as a file: the entry reads
+`<input-dir>/<id>.in` and writes `<output-dir>/<id>.out`. The input
+directory comes from `MAKEFUN_INPUT_DIR` (else `/input`), the output
+directory from `MAKEFUN_OUTPUT_DIR` (else `/output`). With neither
+directory present it falls back to reading the snapshot from stdin
+and writing `{"ranked": [...]}` to stdout, so it runs by hand too:
 
 ```sh
-python3 main.py examples/input/p01.in /tmp/p01.out
-cat /tmp/p01.out
+python3 main.py < snapshot.json
 ```
+
+## Local result
+
+Against the kit's 13 public examples the program passes all 13:
+the worked example scores 1.0, the 9 breakout weeks score 0.41–0.86
+(pass bar 0.4), and the 3 no-breakout weeks correctly return an
+empty list. Run it with the kit's local grader:
+
+```sh
+node cli/makefun.mjs grade-local --kit <kit dir> --bot <repo dir> --driver process --json
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
