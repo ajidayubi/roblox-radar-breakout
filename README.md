@@ -1,66 +1,54 @@
-# Undervisited Radar — Rank the Next Roblox Breakout
+# Undervisited Radar — Roblox Breakout Forecast
 
-[![competition](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ajidayubi/roblox-radar-breakout/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ajidayubi/roblox-radar-breakout/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Undervisited Radar](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ajidayubi/roblox-radar-breakout/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ajidayubi/roblox-radar-breakout/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Entry for the make.fun competition
-[Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
+Entry for [Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) on make.fun.
 
 ## What it does
 
-`main.py` is a pure-Python (standard library only), offline program that
-reads one JSON snapshot of Roblox game records and writes a ranked
-shortlist of the game ids most likely to pass 100,000 total visits
-within the 30 days after the snapshot. Only games under 25,000 total
-visits may appear, at most 10, first = surest. An empty list is the
-correct answer for a week in which nothing is on track to break out.
+`main.py` reads one JSON snapshot of Roblox game records and writes a
+ranked shortlist (at most 10 ids) of the games under 25,000 total visits
+most likely to pass 100,000 visits within the 30 days after the
+snapshot. Pure Python standard library, offline, deterministic.
 
-## How it ranks
+## Method
 
-- **Eligibility.** Games with 25,000+ visits are out, games older than
-  90 days are out, and a game whose daily visits jump more than 2.5x
-  in a single day is a one-spike wonder and is rejected.
-- **Adaptive bar.** Platform drift is the ratio of all games' total
-  daily visits over the last 3 days to the first 3 days; the bar is
-  `140,000 * (1.12 / drift) ** 3`, clipped to 80,000–260,000. Rising
-  weeks let many games through, flat weeks almost none.
-- **Established games** (more than 3 nonzero days) are scored from
-  their nonzero days only: the log-linear slope of the last 7 nonzero
-  days, capped at 0.20/day, projected 21 days ahead as a linear
-  accumulation, adjusted by favorites ratio and session length, added
-  to visits so far. A game is picked when that projected total clears
-  the week's bar.
-- **Brand-new games** (at most 3 nonzero days) are scored from
-  last-day level × favorites ratio × session length, and only ones
-  already pulling at least 700 visits on their last day count. At most
-  2 are appended after the established picks, only when at least one
-  established game was picked.
+- **Eligibility:** visits under 25,000 and age at most 90 days.
+- **Adaptive bar:** the platform drift (total daily visits, last 3 days
+  vs first 3 days) sets the bar a projected score must clear:
+  `140,000 * (1.12 / drift) ** 3`, clipped to `[80,000, 260,000]`.
+- **Scoring (nonzero days only):** one-day spikes over 2.5x are
+  rejected; the trend is the log-linear slope of the last 7 nonzero
+  days (capped at 0.20/day) projected 21 days ahead (capped at 100x the
+  base rate); favorites share and session length adjust the projection;
+  the score fades softly after 45 days old.
+- **Established games** (more than 3 nonzero days):
+  `score = visits + last * sum(t=1..21) max(0, 1 + slope*t) * (1 + 7*fav) * ((sess + 3) / 10) ** 0.7`,
+  picked when the score clears the bar, best first.
+- **New games** (3 or fewer nonzero days): `score = last * fav * sess`,
+  only when the last day reached at least 700 visits; at most two are
+  appended after the established picks, and only when there is at least
+  one established pick.
+- **A week with no breakout is answered with an empty list.**
 
-## Interface
-
-The grader mounts one case as a file: the entry reads
-`<input-dir>/<id>.in` and writes `<output-dir>/<id>.out`. The input
-directory comes from `MAKEFUN_INPUT_DIR` (else `/input`), the output
-directory from `MAKEFUN_OUTPUT_DIR` (else `/output`). With neither
-directory present it falls back to reading the snapshot from stdin
-and writing `{"ranked": [...]}` to stdout, so it runs by hand too:
+## Run
 
 ```sh
 python3 main.py < snapshot.json
 ```
 
-## Local result
-
-Against the kit's 13 public examples the program passes all 13:
-the worked example scores 1.0, the 9 breakout weeks score 0.41–0.86
-(pass bar 0.4), and the 3 no-breakout weeks correctly return an
-empty list. Run it with the kit's local grader:
+Or with directories (the harness sets these):
 
 ```sh
-node cli/makefun.mjs grade-local --kit <kit dir> --bot <repo dir> --driver process --json
+MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
 ```
+
+Without those variables, `/input` and `/output` are used when they
+exist; otherwise the snapshot is read from stdin and the answer is
+written to stdout as `{"ranked": [...]}`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
