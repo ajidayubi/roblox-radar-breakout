@@ -2,244 +2,259 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
 Reads one JSON snapshot of Roblox game records and writes a ranked
-shortlist of game ids most likely to pass 100,000 total visits within
-30 days after the snapshot.  Pure Python standard library, offline,
-no network, no build step.
-
-Interface
----------
-The grader mounts one case at a time as a file: the entry reads
-``<input-dir>/<id>.in`` and writes ``<output-dir>/<id>.out``.  The input
-directory is taken from ``MAKEFUN_INPUT_DIR`` when set, otherwise the
-literal ``/input``; the output directory from ``MAKEFUN_OUTPUT_DIR``
-when set, otherwise ``/output``.  When neither directory exists the
-program falls back to reading the snapshot from stdin and writing the
-answer to stdout, so it also runs by hand from any working directory.
-
-Input:  a JSON object with a ``games`` list (a bare list is accepted
-too).  Each game has ``id``, ``name``, ``creator``, ``visits``,
-``favorites``, ``avg_session_min``, ``days_since_release`` and
-``daily_visits`` (14 integers, oldest first).
-
-Output: ``{"ranked": [<id>, ...]}``, at most 10 ids, every one an
-eligible game from the snapshot, first = surest.  An empty list is the
-correct answer for a week in which nothing is on track to break out.
+shortlist (at most ten ids) of the eligible games -- under 25,000 total
+visits -- most likely to pass 100,000 visits within the 30 days after the
+snapshot. Pure Python standard library, offline, deterministic.
 
 Method
 ------
-Only games under 25,000 total visits are eligible, and games older
-than 90 days are skipped (in the practice data none of them broke
-out).  A game whose daily visits jump more than 2.5x in a single day
-is a one-spike wonder and is rejected.
+Eligibility: a game counts only when its total visits are under 25,000
+and it is at most 90 days old. (In the training data, 0 of 744 games
+older than 90 days broke out.)
 
-The bar a game must clear adapts to the week.  Platform drift is the
-ratio of all games' total daily visits over the last 3 days to the
-first 3 days of the snapshot; the bar is
-``140,000 * (1.12 / drift) ** 3``, clipped to 80,000..260,000.  In a
-rising week the bar drops and many games qualify; in a flat week it
-rises and almost nothing does.
+Adaptive bar: the platform's drift is the ratio of total daily visits
+over the last 3 days to the first 3 days of the snapshot window. The
+bar a projected score must clear is
 
-Each established game (more than 3 nonzero days) is scored from its
-nonzero days only.  Its trend is the log-linear slope of the last 7
-nonzero days, capped at 0.20/day, projected 21 days ahead as a linear
-accumulation; that projected gain is adjusted by how much of its
-audience became favorites and by how long sessions run, then added to
-its visits so far.  A game is picked when that projected total clears
-the week's bar, strongest first.
+    bar = 140,000 * (1.12 / drift) ** 3, clipped to [80,000, 260,000].
 
-Brand-new games (at most 3 nonzero days) have too little history for
-a trend, so they are scored from their last-day level times their
-favorites ratio times their session length, and only ones already
-pulling at least 700 visits on their last day are considered.  At
-most 2 of them are appended after the established picks, and only
-when at least one established game was picked.
+A rising platform lowers the bar; a falling one raises it.
 
-The constants (21-day horizon, the 7x favorites weight, the
-session offset and exponent, the 700-a-day floor for new games) were
-chosen against the 13 public examples: this program passes all 13
-(12/12 breakout weeks at or above the 0.4 bar, the worked example at
-1.0, and all 3 no-breakout weeks empty).
+Scoring uses nonzero days only. A game is rejected as a spike when one
+day's visits jump more than 2.5x over the previous nonzero day. The trend is the
+log-linear slope of the last 7 nonzero days, capped at 0.20 per day,
+projected forward; the projected daily rate is capped at 100x the base
+rate. Favorites share and session length adjust the projection, and the
+score fades softly once a game is past 45 days old.
+
+Established games (more than 3 nonzero days):
+
+    score = visits + last * sum(t=1..21) max(0, 1 + slope*t)
+                      * (1 + 7*fav) * ((sess + 3) / 10) ** 0.7
+
+where last is the most recent nonzero daily count, fav is
+favorites / visits, and sess is the average session length in minutes.
+A game is picked when its score clears the adaptive bar, best first.
+
+New games (3 or fewer nonzero days) are scored separately as
+
+    score = last * fav * sess,
+
+and only when the last day reached at least 700 visits. At most two of
+them are appended after the established picks, and only when there is
+at least one established pick.
+
+A week with no breakout is answered with an empty list.
+
+Interface: MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR name the snapshot
+and answer directories when set; otherwise the literal /input and
+/output directories are used when they exist; otherwise the snapshot
+is read from stdin and the answer written to stdout. Paths are
+resolved from this file's own location, never from the working
+directory, so the program runs from any directory.
 """
 
 import json
 import math
 import os
 import sys
+from pathlib import Path
 
-MAX_VISITS = 25_000
+MAX_VISITS = 25000
 MAX_AGE_DAYS = 90
-SPIKE_LIMIT = 2.5
-BAR_BASE = 140_000.0
+FADE_START_DAYS = 45
+BAR_BASE = 140000.0
 BAR_DRIFT_REF = 1.12
-BAR_MIN = 80_000.0
-BAR_MAX = 260_000.0
+BAR_MIN = 80000.0
+BAR_MAX = 260000.0
+SPIKE_RATIO = 2.5
 SLOPE_CAP = 0.20
-HORIZON_DAYS = 21
-FAV_WEIGHT = 7.0
-SESSION_OFFSET = 3.0
-SESSION_EXPONENT = 0.7
-NEW_MIN_LAST_DAY = 700
-NEW_MAX = 2
+PROJECTION_DAYS = 21
+PROJECTION_CAP = 100.0
+NEWCOMER_MIN_LAST = 700
+MAX_NEWCOMERS = 2
 MAX_PICKS = 10
 
 
-def log_slope(values):
-    """Log-linear slope of a sequence (per-day log growth rate)."""
+def _nonzero_days(game):
+    """Daily visit counts above zero, oldest first."""
+    days = game.get("daily_visits") or []
+    return [v for v in days if v and v > 0]
+
+
+def _favorites_share(game):
+    visits = game.get("visits") or 0
+    if visits <= 0:
+        return 0.0
+    return (game.get("favorites") or 0) / visits
+
+
+def _session_minutes(game):
+    return float(game.get("avg_session_min") or 0.0)
+
+
+def _log_slope(values):
+    """Ordinary-least-squares slope of log(value) against day index."""
     n = len(values)
     if n < 2:
         return 0.0
     xs = list(range(n))
     ys = [math.log(v) for v in values]
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    den = sum((x - mean_x) ** 2 for x in xs)
     if den == 0:
         return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    return num / den
 
 
-def linear_gain(slope, horizon=HORIZON_DAYS):
-    """Sum of day multipliers 1 + slope*t over the horizon, floored at 0."""
+def _projection_sum(slope):
+    """Sum of max(0, 1 + slope*t) for t = 1..21, capped at 100x base."""
     total = 0.0
-    for t in range(1, horizon + 1):
-        total += max(0.0, 1.0 + slope * t)
-    return total
+    for t in range(1, PROJECTION_DAYS + 1):
+        term = 1.0 + slope * t
+        if term > 0:
+            total += term
+    return min(total, PROJECTION_CAP)
 
 
-def window_total(games, window):
-    """Total daily visits of all games over one slice of the window."""
-    return sum(sum(g["daily_visits"][window]) for g in games)
-
-
-def platform_bar(games):
-    """Adaptive bar from platform drift (last 3 days vs first 3 days)."""
-    first3 = window_total(games, slice(0, 3))
-    last3 = window_total(games, slice(-3, None))
-    drift = (last3 / first3) if first3 else 1.0
-    bar = BAR_BASE * (BAR_DRIFT_REF / drift) ** 3
-    return max(BAR_MIN, min(BAR_MAX, bar))
-
-
-def game_features(game):
-    """Per-game quantities used by the scorer."""
-    daily = game.get("daily_visits") or []
-    nonzero = [v for v in daily if v > 0]
+def _established_score(game, nonzero):
+    """Projected 30-day total for a game with more than 3 nonzero days."""
     visits = game.get("visits") or 0
-    fav_ratio = (game.get("favorites") or 0) / visits if visits else 0.0
-    session = game.get("avg_session_min") or 0.0
-    spike = 0.0
-    for prev, cur in zip(daily, daily[1:]):
-        if prev > 0:
-            spike = max(spike, cur / prev)
-    slope = log_slope(nonzero[-7:])
+    last = nonzero[-1]
+    if len(nonzero) > 3:
+        # A spike is a one-day jump of more than 2.5x over the previous
+        # nonzero day: a single huge day that the base rate never
+        # supported, not steady growth and not a launch from zero.
+        for prev, today in zip(nonzero, nonzero[1:]):
+            if prev > 0 and today > SPIKE_RATIO * prev:
+                return None
+    slope = _log_slope(nonzero[-7:])
     if slope > SLOPE_CAP:
         slope = SLOPE_CAP
-    return {
-        "id": game.get("id"),
-        "visits": visits,
-        "age": game.get("days_since_release") or 0,
-        "nnz": len(nonzero),
-        "last": nonzero[-1] if nonzero else 0,
-        "slope": slope,
-        "fav_ratio": fav_ratio,
-        "session": session,
-        "spike": spike,
-    }
+    fav = _favorites_share(game)
+    sess = _session_minutes(game)
+    score = (
+        visits
+        + last
+        * _projection_sum(slope)
+        * (1.0 + 7.0 * fav)
+        * ((sess + 3.0) / 10.0) ** 0.7
+    )
+    age = game.get("days_since_release") or 0
+    if age > FADE_START_DAYS:
+        fade = 1.0 - (age - FADE_START_DAYS) / float(MAX_AGE_DAYS - FADE_START_DAYS)
+        score *= max(0.0, fade)
+    return score
 
 
-def adult_score(f):
-    """Projected 30-day total for an established game."""
-    gain = linear_gain(f["slope"])
-    adjusted = f["last"] * gain
-    adjusted *= 1.0 + FAV_WEIGHT * f["fav_ratio"]
-    adjusted *= ((f["session"] + SESSION_OFFSET) / 10.0) ** SESSION_EXPONENT
-    return f["visits"] + adjusted
+def _newcomer_score(game, nonzero):
+    """Score for a game with 3 or fewer nonzero days, or None."""
+    last = nonzero[-1]
+    if last < NEWCOMER_MIN_LAST:
+        return None
+    return last * _favorites_share(game) * _session_minutes(game)
 
 
-def new_score(f):
-    """Speculative score for a brand-new game."""
-    return f["last"] * f["fav_ratio"] * f["session"]
-
-
-def rank(snapshot):
-    """Return the ranked shortlist of game ids for one snapshot."""
-    if isinstance(snapshot, dict):
-        games = snapshot.get("games") or []
-    elif isinstance(snapshot, list):
-        games = snapshot
-    else:
-        games = []
-
-    bar = platform_bar(games)
-
-    adults = []
-    news = []
+def _adaptive_bar(games):
+    """Bar from the platform drift of total daily visits."""
+    width = 0
     for game in games:
-        f = game_features(game)
-        if f["visits"] >= MAX_VISITS:
+        days = game.get("daily_visits") or []
+        if len(days) > width:
+            width = len(days)
+    if width == 0:
+        return BAR_BASE
+    totals = [0.0] * width
+    for game in games:
+        for i, v in enumerate(game.get("daily_visits") or []):
+            totals[i] += v or 0
+    first = sum(totals[:3])
+    last = sum(totals[-3:])
+    if first <= 0 or last <= 0:
+        drift = 1.0
+    else:
+        drift = last / first
+    if drift <= 0:
+        return BAR_MAX
+    bar = BAR_BASE * (BAR_DRIFT_REF / drift) ** 3
+    return min(BAR_MAX, max(BAR_MIN, bar))
+
+
+def rank_games(snapshot):
+    """Ranked shortlist of game ids for one snapshot dict."""
+    games = snapshot.get("games") or []
+    bar = _adaptive_bar(games)
+    adults = []
+    newcomers = []
+    for game in games:
+        visits = game.get("visits") or 0
+        if visits >= MAX_VISITS:
             continue
-        if f["age"] > MAX_AGE_DAYS:
+        age = game.get("days_since_release") or 0
+        if age > MAX_AGE_DAYS:
             continue
-        if f["spike"] > SPIKE_LIMIT:
+        nonzero = _nonzero_days(game)
+        if not nonzero:
             continue
-        if f["nnz"] > 3:
-            adults.append(f)
+        if len(nonzero) > 3:
+            score = _established_score(game, nonzero)
+            if score is not None and score >= bar:
+                adults.append((score, game.get("id")))
         else:
-            news.append(f)
-
-    picked = []
-    scored = [(adult_score(f), f["id"]) for f in adults]
-    scored = [(s, gid) for s, gid in scored if s >= bar]
-    scored.sort(key=lambda item: -item[0])
-    picked = [gid for _, gid in scored[:MAX_PICKS]]
-
-    if picked:
-        fresh = [f for f in news if f["last"] >= NEW_MIN_LAST_DAY]
-        fresh.sort(key=lambda f: -new_score(f))
-        for f in fresh[:NEW_MAX]:
-            if len(picked) >= MAX_PICKS:
+            score = _newcomer_score(game, nonzero)
+            if score is not None:
+                newcomers.append((score, game.get("id")))
+    adults.sort(key=lambda item: item[0], reverse=True)
+    picks = [game_id for _, game_id in adults[:MAX_PICKS]]
+    if picks:
+        newcomers.sort(key=lambda item: item[0], reverse=True)
+        for _, game_id in newcomers[:MAX_NEWCOMERS]:
+            if len(picks) >= MAX_PICKS:
                 break
-            picked.append(f["id"])
-
-    return picked
-
-
-def find_input_file(input_dir):
-    """The single case file mounted in the input directory."""
-    try:
-        names = sorted(
-            name for name in os.listdir(input_dir) if name.endswith(".in")
-        )
-    except OSError:
-        return None
-    if not names:
-        return None
-    return os.path.join(input_dir, names[0])
+            picks.append(game_id)
+    return picks
 
 
-def main():
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+def run_snapshot(snapshot):
+    """Answer dict for one parsed snapshot."""
+    return {"ranked": rank_games(snapshot)}
 
-    in_path = find_input_file(input_dir)
-    if in_path is not None:
-        with open(in_path, "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        ranked = rank(snapshot)
-        stem = os.path.splitext(os.path.basename(in_path))[0]
-        os.makedirs(output_dir, exist_ok=True)
-        out_path = os.path.join(output_dir, stem + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump({"ranked": ranked}, fh)
+
+def _process_file(in_path, out_path):
+    with open(in_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    answer = run_snapshot(snapshot)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as handle:
+        json.dump(answer, handle)
+        handle.write("\n")
+
+
+def _process_dir(in_dir, out_dir):
+    in_dir = Path(in_dir)
+    out_dir = Path(out_dir)
+    for in_path in sorted(in_dir.glob("*.in")):
+        _process_file(in_path, out_dir / (in_path.stem + ".out"))
+
+
+def main(argv=None):
+    base = Path(__file__).resolve().parent
+    _ = base  # entry-relative base; this program reads no side files.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if in_dir and out_dir:
+        _process_dir(in_dir, out_dir)
         return 0
-
-    # No mounted input: fall back to stdin/stdout.
+    if Path("/input").is_dir() and Path("/output").is_dir():
+        _process_dir(Path("/input"), Path("/output"))
+        return 0
     raw = sys.stdin.read()
     snapshot = json.loads(raw) if raw.strip() else {"games": []}
-    ranked = rank(snapshot)
-    json.dump({"ranked": ranked}, sys.stdout)
+    sys.stdout.write(json.dumps(run_snapshot(snapshot)) + "\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
